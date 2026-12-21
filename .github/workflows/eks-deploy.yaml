@@ -6,121 +6,267 @@ on:
   release:
     types:
       - "created"
+  workflow_dispatch:
 
 jobs:
   deploy:
-    name: "Setup, Build, Publish, and Deploy"
+    name: "Verify or deploy through OIDC"
+    if: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment: "preview"
+    permissions:
+      contents: read
+      id-token: write
     env:
-      # Infrastructure configuration
+      AWS_DEPLOY_ROLE_ARN: "${{ vars.AWS_DEPLOY_ROLE_ARN }}"
+      AWS_ROLE_NAME: "war-github-watchflow-deploy"
+      AWS_EKS_RELAY_INSTANCE_ID: "${{ vars.AWS_EKS_RELAY_INSTANCE_ID }}"
       EKS_CLUSTER: "${{ vars.EKS_CLUSTER }}"
       EKS_NAMESPACE: "${{ vars.EKS_NAMESPACE }}"
       AWS_REGION: "${{ vars.AWS_REGION }}"
       RELEASE_NAME: "${{ vars.RELEASE_NAME }}"
       PUBLIC_DOMAIN: "${{ vars.PUBLIC_DOMAIN }}"
       ECR_REPOSITORY: "${{ vars.ECR_REPOSITORY }}"
-
-      # Certificate configuration
       CERT_ISSUER_NAME: "${{ vars.CERT_ISSUER_NAME }}"
-
-      # Application configuration
       PORT: "8000"
       HELM_PATH: "helm-chart"
-      JOB_STATUS: "succeeded"
-
-      # AWS credentials
-      AWS_ACCESS_KEY_ID: "${{ secrets.AWS_ACCESS_KEY_ID }}"
-      AWS_SECRET_ACCESS_KEY: "${{ secrets.AWS_SECRET_ACCESS_KEY }}"
-
-      # GitHub App Configuration
-      APP_NAME_GITHUB: "watchflow"
-      APP_CLIENT_ID_GITHUB: "${{ secrets.APP_CLIENT_ID_GITHUB }}"
-      APP_CLIENT_SECRET_GITHUB: "${{ secrets.APP_CLIENT_SECRET_GITHUB }}"
-      PRIVATE_KEY_BASE64_GITHUB: "${{ secrets.PRIVATE_KEY_BASE64_GITHUB }}"
-      WEBHOOK_SECRET_GITHUB: "${{ secrets.WEBHOOK_SECRET_GITHUB }}"
-
-      # AI service secrets
-      OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}"
-      LANGCHAIN_API_KEY: "${{ secrets.LANGCHAIN_API_KEY }}"
-      LANGCHAIN_PROJECT: "${{ secrets.LANGCHAIN_PROJECT }}"
-
-    permissions:
-      contents: "read"
-      id-token: "write"
-      packages: "write"
 
     steps:
-      # Checkout the repository code
       - name: "Checkout"
-        uses: actions/checkout@v4
-
-      # Configure AWS credentials for EKS and ECR access
-      - name: "Configure AWS credentials"
-        uses: aws-actions/configure-aws-credentials@v4
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          aws-access-key-id: "${{ env.AWS_ACCESS_KEY_ID }}"
-          aws-secret-access-key: "${{ env.AWS_SECRET_ACCESS_KEY }}"
-          aws-region: "${{ env.AWS_REGION }}"
+          persist-credentials: false
 
-      # Login to Amazon ECR to push Docker images
-      - name: "Login to Amazon ECR"
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      # Build and push Docker image to ECR
-      - name: "Build, tag, and push image to Amazon ECR"
-        id: ecr-push
-        env:
-          ECR_REGISTRY: "${{ steps.login-ecr.outputs.registry }}"
-          ECR_REPOSITORY: "${{ env.ECR_REPOSITORY }}"
-          IMAGE_TAG: "${{ github.sha }}"
+      - name: "Verify deployment target"
         run: |
-          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
-          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
-          echo "image_repository=$ECR_REGISTRY/$ECR_REPOSITORY" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          [[ "$AWS_REGION" == "eu-west-2" && "$EKS_CLUSTER" == "war-eks-cluster" && "$EKS_NAMESPACE" == "prod" ]]
+          [[ "$RELEASE_NAME" == "watchflow-dev-api" && "$ECR_REPOSITORY" == "watchflow_dev_api" ]]
+          [[ "$AWS_EKS_RELAY_INSTANCE_ID" =~ ^i-[0-9a-f]{17}$ ]]
+          role_pattern="^arn:aws:iam::([0-9]{12}):role/$AWS_ROLE_NAME$"
+          if [[ ! "$AWS_DEPLOY_ROLE_ARN" =~ $role_pattern ]]; then
+            echo "::error::AWS_DEPLOY_ROLE_ARN must identify the approved deployment role."
+            exit 1
+          fi
+          account="${BASH_REMATCH[1]}"
+          {
+            printf 'AWS_ACCOUNT_ID=%s\n' "$account"
+            printf 'ECR_REGISTRY=%s.dkr.ecr.%s.amazonaws.com\n' "$account" "$AWS_REGION"
+          } >> "$GITHUB_ENV"
 
-      # Update kubeconfig to connect to EKS cluster
-      - name: "Update kubeconfig"
-        run: aws eks update-kubeconfig --region "${{ env.AWS_REGION }}" --name "${{ env.EKS_CLUSTER }}"
+      - name: "Assume scoped deployment role through OIDC"
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: "${{ env.AWS_REGION }}"
+          role-to-assume: "${{ env.AWS_DEPLOY_ROLE_ARN }}"
+          role-session-name: watchflow-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 3600
+          allowed-account-ids: "${{ env.AWS_ACCOUNT_ID }}"
+          unset-current-credentials: true
+          mask-aws-account-id: true
 
-      # Deploy application using Helm chart
-      - name: "Install or upgrade helm chart"
+      - name: "Verify deployment identity and ECR repository"
+        run: |
+          set -euo pipefail
+          [[ "$(aws sts get-caller-identity --query Account --output text)" == "$AWS_ACCOUNT_ID" ]]
+          [[ "$(aws sts get-caller-identity --query Arn --output text)" == "arn:aws:sts::$AWS_ACCOUNT_ID:assumed-role/$AWS_ROLE_NAME/"* ]]
+          aws ecr describe-images --region "$AWS_REGION" --repository-name "$ECR_REPOSITORY" --max-items 1 >/dev/null
+          echo "Verified the scoped OIDC identity and target ECR repository."
+
+      - name: "Build, tag, and push image to Amazon ECR"
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout "$ECR_REGISTRY" >/dev/null 2>&1 || true' EXIT
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker build --tag "$image" .
+          docker push "$image"
+
+      - name: "Install pinned AWS Session Manager plugin"
+        run: |
+          set -euo pipefail
+          package="$(mktemp --suffix=.deb "$RUNNER_TEMP/session-manager-plugin.XXXXXX")"
+          trap 'rm -f "$package"' EXIT
+          curl --fail --silent --show-error --location \
+            --output "$package" \
+            https://s3.amazonaws.com/session-manager-downloads/plugin/1.2.936.0/ubuntu_64bit/session-manager-plugin.deb
+          printf '%s  %s\n' f042771a760edf8397c05bcd163179b60016ef2c374cab8df3d9da91e5da6200 "$package" | sha256sum --check
+          sudo dpkg -i "$package"
+          session-manager-plugin --version
+
+      - name: "Connect to the private EKS API"
+        run: |
+          set -euo pipefail
+          umask 077
+          tunnel_dir="$(mktemp -d "$RUNNER_TEMP/eks-tunnel.XXXXXX")"
+          kubeconfig="$tunnel_dir/kubeconfig"
+          {
+            printf 'EKS_TUNNEL_DIR=%s\n' "$tunnel_dir"
+            printf 'KUBECONFIG=%s\n' "$kubeconfig"
+          } >> "$GITHUB_ENV"
+
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER" --kubeconfig "$kubeconfig" >/dev/null
+          cluster_entry="$(kubectl --kubeconfig "$kubeconfig" config view --minify -o jsonpath='{.contexts[0].context.cluster}')"
+          endpoint="$(kubectl --kubeconfig "$kubeconfig" config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+          [[ "$endpoint" == https://* ]]
+          hostname="${endpoint#https://}"
+          [[ "$hostname" =~ ^[A-Za-z0-9.-]+$ ]]
+          kubectl --kubeconfig "$kubeconfig" config set-cluster "$cluster_entry" \
+            --server=https://127.0.0.1:8443 --tls-server-name="$hostname" >/dev/null
+
+          if nc -z 127.0.0.1 8443; then
+            echo "::error::Local EKS tunnel port is already in use."
+            exit 1
+          fi
+          aws ssm start-session --target "$AWS_EKS_RELAY_INSTANCE_ID" \
+            --document-name war-eks-private-api-tunnel --region "$AWS_REGION" \
+            > "$tunnel_dir/session.log" 2>&1 < /dev/null &
+          pid=$!
+          printf '%s\n' "$pid" > "$tunnel_dir/pid"
+          session_id=""
+          for _ in {1..60}; do
+            session_id="$(sed -n 's/^Starting session with SessionId: \([^[:space:]]*\).*$/\1/p' "$tunnel_dir/session.log" | head -n 1)"
+            if [[ -n "$session_id" ]]; then
+              printf '%s\n' "$session_id" > "$tunnel_dir/session-id"
+              if nc -z 127.0.0.1 8443; then
+                break
+              fi
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::The SSM tunnel exited before it became ready."
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ -z "$session_id" ]] || ! nc -z 127.0.0.1 8443; then
+            echo "::error::The SSM tunnel did not become ready."
+            exit 1
+          fi
+          kubectl --kubeconfig "$kubeconfig" version --request-timeout=15s >/dev/null
+          echo "Connected to EKS through the dedicated TLS-preserving tunnel."
+
+      - name: "Verify deployment permissions without deploying"
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          require_permission() {
+            if ! kubectl auth can-i "$@" --namespace "$EKS_NAMESPACE" --request-timeout=15s --quiet; then
+              echo "::error::Required deployment permission is missing: $*"
+              exit 1
+            fi
+          }
+          deny_permission() {
+            if [[ "$(kubectl auth can-i "$@" --request-timeout=15s || true)" != "no" ]]; then
+              echo "::error::Expected a denied deployment permission: $*"
+              exit 1
+            fi
+          }
+          for resource in deployments.apps services ingresses.networking.k8s.io certificates.cert-manager.io horizontalpodautoscalers.autoscaling; do
+            for verb in get update patch delete; do
+              require_permission "$verb" "$resource/$RELEASE_NAME"
+            done
+            for verb in create list watch; do
+              require_permission "$verb" "$resource"
+            done
+          done
+          # Helm stores versioned release history in namespace-scoped Secrets.
+          for verb in get list watch create update patch delete; do
+            require_permission "$verb" secrets
+          done
+          for resource in pods replicasets.apps; do
+            for verb in get list watch; do
+              require_permission "$verb" "$resource"
+            done
+          done
+          deny_permission patch deployments.apps/warestack-com-api --namespace prod
+          deny_permission patch "deployments.apps/$RELEASE_NAME" --namespace dev
+          deny_permission create pods --subresource=exec --namespace prod
+          deny_permission create rolebindings.rbac.authorization.k8s.io --namespace prod
+          deny_permission create clusterrolebindings.rbac.authorization.k8s.io
+          kubectl get deployment "$RELEASE_NAME" --namespace "$EKS_NAMESPACE" --output name
+          echo "Verified the deployment identity, ECR metadata and intended Kubernetes permissions. No image was pushed or release deployed."
+
+      - name: "Install or upgrade Helm chart"
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
-          IMAGE_TAG: "${{ github.sha }}"
-          IMAGE_REPOSITORY: "${{ steps.ecr-push.outputs.image_repository }}"
-        run: |-
-          helm upgrade "${{ env.RELEASE_NAME }}" "${{ env.HELM_PATH }}" --namespace "${{ env.EKS_NAMESPACE }}" \
-            --values "${{ env.HELM_PATH }}/values.yaml" \
-            --set image.repository=${{ env.IMAGE_REPOSITORY }} \
-            --set image.tag=${{ env.IMAGE_TAG }} \
-            --set secrets.APP_NAME_GITHUB=${{ env.APP_NAME_GITHUB }} \
-            --set secrets.APP_CLIENT_ID_GITHUB=${{ env.APP_CLIENT_ID_GITHUB }} \
-            --set secrets.APP_CLIENT_SECRET_GITHUB=${{ env.APP_CLIENT_SECRET_GITHUB }} \
-            --set secrets.PRIVATE_KEY_BASE64_GITHUB=${{ env.PRIVATE_KEY_BASE64_GITHUB }} \
-            --set secrets.WEBHOOK_SECRET_GITHUB=${{ env.WEBHOOK_SECRET_GITHUB }} \
-            --set secrets.OPENAI_API_KEY=${{ env.OPENAI_API_KEY }} \
-            --set secrets.LANGCHAIN_API_KEY=${{ env.LANGCHAIN_API_KEY }} \
-            --set secrets.LANGCHAIN_PROJECT=${{ env.LANGCHAIN_PROJECT }} \
-            --set ingress.hosts[0].host=${{ env.PUBLIC_DOMAIN }} \
-            --set ingress.tls[0].secretName=${{ env.RELEASE_NAME }}-tls \
-            --set ingress.tls[0].hosts[0]=${{ env.PUBLIC_DOMAIN }} \
+          APP_NAME_GITHUB: "watchflow"
+          APP_CLIENT_ID_GITHUB: "${{ secrets.APP_CLIENT_ID_GITHUB }}"
+          APP_CLIENT_SECRET_GITHUB: "${{ secrets.APP_CLIENT_SECRET_GITHUB }}"
+          PRIVATE_KEY_BASE64_GITHUB: "${{ secrets.PRIVATE_KEY_BASE64_GITHUB }}"
+          WEBHOOK_SECRET_GITHUB: "${{ secrets.WEBHOOK_SECRET_GITHUB }}"
+          OPENAI_API_KEY: "${{ secrets.OPENAI_API_KEY }}"
+          LANGCHAIN_API_KEY: "${{ secrets.LANGCHAIN_API_KEY }}"
+          LANGCHAIN_PROJECT: "${{ secrets.LANGCHAIN_PROJECT }}"
+        run: |
+          set -euo pipefail
+          umask 077
+          values_file="$(mktemp --suffix=.json "$RUNNER_TEMP/watchflow-values.XXXXXX")"
+          trap 'rm -f "$values_file"' EXIT
+          python3 - "$values_file" <<'PYTHON'
+          import json
+          import os
+          import sys
+
+          keys = (
+              "APP_NAME_GITHUB",
+              "APP_CLIENT_ID_GITHUB",
+              "APP_CLIENT_SECRET_GITHUB",
+              "PRIVATE_KEY_BASE64_GITHUB",
+              "WEBHOOK_SECRET_GITHUB",
+              "OPENAI_API_KEY",
+              "LANGCHAIN_API_KEY",
+              "LANGCHAIN_PROJECT",
+          )
+          with open(sys.argv[1], "w", encoding="utf-8") as values:
+              json.dump({"secrets": {key: os.environ[key] for key in keys}}, values)
+          PYTHON
+          helm upgrade "$RELEASE_NAME" "$HELM_PATH" --namespace "$EKS_NAMESPACE" \
+            --values "$HELM_PATH/values.yaml" --values "$values_file" \
+            --set-string "image.repository=$ECR_REGISTRY/$ECR_REPOSITORY" \
+            --set-string "image.tag=$GITHUB_SHA" \
+            --set-string "ingress.hosts[0].host=$PUBLIC_DOMAIN" \
+            --set-string "ingress.tls[0].secretName=$RELEASE_NAME-tls" \
+            --set-string "ingress.tls[0].hosts[0]=$PUBLIC_DOMAIN" \
             --set cert.enabled=true \
-            --set cert.tls.secretName=${{ env.RELEASE_NAME }}-tls \
-            --set cert.issuerRef.name=${{ env.CERT_ISSUER_NAME }} \
+            --set-string "cert.tls.secretName=$RELEASE_NAME-tls" \
+            --set-string "cert.issuerRef.name=$CERT_ISSUER_NAME" \
             --set cert.issuerRef.kind=ClusterIssuer \
-            --set cert.commonName=${{ env.PUBLIC_DOMAIN }} \
-            --set cert.dnsNames.hosts[0]=${{ env.PUBLIC_DOMAIN }} \
-            --set service.port=${{ env.PORT }} \
+            --set-string "cert.commonName=$PUBLIC_DOMAIN" \
+            --set-string "cert.dnsNames.hosts[0]=$PUBLIC_DOMAIN" \
+            --set "service.port=$PORT" \
             --install
-        shell: bash
 
-      # Set status to failed on any's step failure
-      - name: "Set status to failed on any's step failure"
-        if: ${{ failure() }}
-        run: echo "JOB_STATUS=failed" >> $GITHUB_ENV
-
-      # Exit with error on failure
-      - name: "Exit with error on failure"
-        if: ${{ failure() }}
-        run: exit 1
+      - name: "Close private EKS tunnel"
+        if: ${{ always() }}
+        run: |
+          set -u
+          if [[ -z "${EKS_TUNNEL_DIR:-}" || "$EKS_TUNNEL_DIR" != "$RUNNER_TEMP"/eks-tunnel.* || ! -d "$EKS_TUNNEL_DIR" ]]; then
+            exit 0
+          fi
+          status=0
+          session_id=""
+          if [[ -f "$EKS_TUNNEL_DIR/session-id" ]]; then
+            session_id="$(cat "$EKS_TUNNEL_DIR/session-id")"
+          elif [[ -f "$EKS_TUNNEL_DIR/session.log" ]]; then
+            session_id="$(sed -n 's/^Starting session with SessionId: \([^[:space:]]*\).*$/\1/p' "$EKS_TUNNEL_DIR/session.log" | head -n 1)"
+          fi
+          if [[ -n "$session_id" ]] && ! aws ssm terminate-session --region "$AWS_REGION" --session-id "$session_id" >/dev/null 2>&1; then
+            echo "::error::The SSM session could not be terminated."
+            status=1
+          fi
+          if [[ -f "$EKS_TUNNEL_DIR/pid" ]]; then
+            pid="$(cat "$EKS_TUNNEL_DIR/pid")"
+            if [[ -z "$session_id" ]]; then
+              echo "::error::The SSM session could not be identified for termination."
+              status=1
+            fi
+            if [[ "$pid" =~ ^[0-9]+$ ]]; then
+              pkill -TERM -P "$pid" 2>/dev/null || true
+              kill -TERM "$pid" 2>/dev/null || true
+            fi
+          fi
+          rm -rf -- "$EKS_TUNNEL_DIR"
+          exit "$status"
