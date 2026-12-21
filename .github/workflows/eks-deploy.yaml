@@ -14,7 +14,9 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: "preview"
+    environment:
+      name: preview
+      deployment: ${{ github.event_name != 'workflow_dispatch' }}
     permissions:
       contents: read
       id-token: write
