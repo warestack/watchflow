@@ -123,19 +123,85 @@ jobs:
             echo "::error::Local EKS tunnel port is already in use."
             exit 1
           fi
-          aws ssm start-session --target "$AWS_EKS_RELAY_INSTANCE_ID" \
+          plugin_path="$(realpath "$(command -v session-manager-plugin)")"
+          mkdir "$tunnel_dir/bin"
+          cat > "$tunnel_dir/bin/session-manager-plugin" <<'PYTHON'
+          #!/usr/bin/env python3
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          plugin = os.environ["SSM_PLUGIN_PATH"]
+          arguments = sys.argv[1:]
+          if arguments == ["--version"]:
+              os.execv(plugin, [plugin, *arguments])
+          if len(arguments) != 6 or arguments[2] != "StartSession":
+              sys.exit(1)
+
+          response_variable = "AWS_SSM_START_SESSION_RESPONSE"
+          response = os.environ.get(response_variable) if arguments[0] == response_variable else arguments[0]
+          try:
+              session_id = json.loads(response)["SessionId"]
+              if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_+=,.@-]{0,95}", session_id):
+                  sys.exit(1)
+          except (TypeError, ValueError, KeyError):
+              sys.exit(1)
+
+          # Record only the session ID before the plugin can fail or open the tunnel.
+          directory = Path(os.environ["SSM_TUNNEL_DIR"])
+          pending = directory / "session-id.tmp"
+          try:
+              with pending.open("x", encoding="ascii") as receipt:
+                  receipt.write(session_id + "\n")
+                  receipt.flush()
+                  os.fsync(receipt.fileno())
+              os.replace(pending, directory / "session-id")
+          except OSError:
+              # If the receipt could not be written, terminate the known session
+              # directly. The cleanup step still requires a recoverable receipt.
+              try:
+                  recoverable = pending.read_bytes() == (session_id + "\n").encode("ascii")
+              except OSError:
+                  recoverable = False
+              if not recoverable:
+                  try:
+                      subprocess.run(
+                          ["aws", "ssm", "terminate-session", "--session-id=" + session_id,
+                           "--region", arguments[1], "--cli-connect-timeout", "5", "--cli-read-timeout", "10"],
+                          env={key: value for key, value in os.environ.items() if key != response_variable},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False,
+                      )
+                  except (OSError, subprocess.TimeoutExpired):
+                      pass
+              sys.exit(1)
+
+          # A legacy CLI may pass the response as an argument. Keep the token out
+          # of the pinned plugin's command line in either case.
+          os.environ[response_variable] = response
+          arguments[0] = response_variable
+          os.execv(plugin, [plugin, *arguments])
+          PYTHON
+          chmod 700 "$tunnel_dir/bin/session-manager-plugin"
+
+          # Do not retry a StartSession request whose response may have been lost.
+          touch "$tunnel_dir/start-attempted"
+          # shellcheck disable=SC2016
+          setsid --wait env AWS_MAX_ATTEMPTS=1 PATH="$tunnel_dir/bin:$PATH" \
+            SSM_PLUGIN_PATH="$plugin_path" SSM_TUNNEL_DIR="$tunnel_dir" \
+            bash -euc 'printf "%s\n" "$$" > "$SSM_TUNNEL_DIR/pid.tmp"; mv -f "$SSM_TUNNEL_DIR/pid.tmp" "$SSM_TUNNEL_DIR/pid"; exec aws "$@"' _ \
+            ssm start-session --target "$AWS_EKS_RELAY_INSTANCE_ID" \
             --document-name war-eks-private-api-tunnel --region "$AWS_REGION" \
-            > "$tunnel_dir/session.log" 2>&1 < /dev/null &
+            --cli-connect-timeout 5 --cli-read-timeout 15 \
+            >/dev/null 2>&1 < /dev/null &
           pid=$!
-          printf '%s\n' "$pid" > "$tunnel_dir/pid"
           session_id=""
           for _ in {1..60}; do
-            session_id="$(sed -n 's/^Starting session with SessionId: \([^[:space:]]*\).*$/\1/p' "$tunnel_dir/session.log" | head -n 1)"
-            if [[ -n "$session_id" ]]; then
-              printf '%s\n' "$session_id" > "$tunnel_dir/session-id"
-              if nc -z 127.0.0.1 8443; then
-                break
-              fi
+            if [[ -f "$tunnel_dir/session-id" ]] && IFS= read -r session_id < "$tunnel_dir/session-id" &&
+              [[ "$session_id" =~ ^[A-Za-z0-9_][A-Za-z0-9_+=,.@-]{0,95}$ ]] && nc -z 127.0.0.1 8443; then
+              break
             fi
             if ! kill -0 "$pid" 2>/dev/null; then
               echo "::error::The SSM tunnel exited before it became ready."
@@ -143,7 +209,7 @@ jobs:
             fi
             sleep 1
           done
-          if [[ -z "$session_id" ]] || ! nc -z 127.0.0.1 8443; then
+          if [[ ! "$session_id" =~ ^[A-Za-z0-9_][A-Za-z0-9_+=,.@-]{0,95}$ ]] || ! nc -z 127.0.0.1 8443; then
             echo "::error::The SSM tunnel did not become ready."
             exit 1
           fi
@@ -249,25 +315,75 @@ jobs:
             exit 0
           fi
           status=0
-          session_id=""
-          if [[ -f "$EKS_TUNNEL_DIR/session-id" ]]; then
-            session_id="$(cat "$EKS_TUNNEL_DIR/session-id")"
-          elif [[ -f "$EKS_TUNNEL_DIR/session.log" ]]; then
-            session_id="$(sed -n 's/^Starting session with SessionId: \([^[:space:]]*\).*$/\1/p' "$EKS_TUNNEL_DIR/session.log" | head -n 1)"
-          fi
-          if [[ -n "$session_id" ]] && ! aws ssm terminate-session --region "$AWS_REGION" --session-id "$session_id" >/dev/null 2>&1; then
-            echo "::error::The SSM session could not be terminated."
-            status=1
-          fi
-          if [[ -f "$EKS_TUNNEL_DIR/pid" ]]; then
-            pid="$(cat "$EKS_TUNNEL_DIR/pid")"
-            if [[ -z "$session_id" ]]; then
-              echo "::error::The SSM session could not be identified for termination."
+          read_session_id() {
+            local receipt candidate trailing
+            for receipt in "$EKS_TUNNEL_DIR/session-id" "$EKS_TUNNEL_DIR/session-id.tmp"; do
+              if [[ -f "$receipt" ]] &&
+                { IFS= read -r candidate && ! IFS= read -r trailing && [[ -z "$trailing" ]]; } < "$receipt" &&
+                [[ "$candidate" =~ ^[A-Za-z0-9_][A-Za-z0-9_+=,.@-]{0,95}$ ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done
+            return 1
+          }
+          terminate_session() {
+            if ! AWS_MAX_ATTEMPTS=1 aws ssm terminate-session --region "$AWS_REGION" \
+              --session-id="$1" --cli-connect-timeout 5 --cli-read-timeout 10 >/dev/null 2>&1; then
+              echo "::error::The SSM session could not be terminated."
               status=1
             fi
-            if [[ "$pid" =~ ^[0-9]+$ ]]; then
-              pkill -TERM -P "$pid" 2>/dev/null || true
-              kill -TERM "$pid" 2>/dev/null || true
+          }
+
+          pid=""
+          if [[ -f "$EKS_TUNNEL_DIR/pid" ]]; then
+            IFS= read -r pid < "$EKS_TUNNEL_DIR/pid" || pid=""
+          fi
+          session_id="$(read_session_id || true)"
+          if [[ -f "$EKS_TUNNEL_DIR/start-attempted" && -z "$session_id" ]]; then
+            # Allow the bounded StartSession call to publish its receipt before
+            # stopping its private process group. Never retry an ambiguous start.
+            for _ in {1..25}; do
+              if [[ -z "$pid" && -f "$EKS_TUNNEL_DIR/pid" ]]; then
+                IFS= read -r pid < "$EKS_TUNNEL_DIR/pid" || pid=""
+              fi
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+              session_id="$(read_session_id || true)"
+              [[ -n "$session_id" ]] && break
+            done
+          fi
+          if [[ -n "$session_id" ]]; then
+            terminate_session "$session_id"
+          fi
+          if [[ -z "$pid" && -f "$EKS_TUNNEL_DIR/pid" ]]; then
+            IFS= read -r pid < "$EKS_TUNNEL_DIR/pid" || pid=""
+          fi
+          if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+            for _ in {1..5}; do
+              if ! kill -0 -- "-$pid" 2>/dev/null && ! kill -0 "$pid" 2>/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            if kill -0 -- "-$pid" 2>/dev/null; then
+              kill -KILL -- "-$pid" 2>/dev/null || true
+            elif kill -0 "$pid" 2>/dev/null; then
+              kill -KILL "$pid" 2>/dev/null || true
+            fi
+          fi
+          if [[ -f "$EKS_TUNNEL_DIR/start-attempted" && -z "$session_id" ]]; then
+            # A cancellation may interrupt the final atomic rename; accept a
+            # complete temporary receipt and recheck after stopping the writer.
+            session_id="$(read_session_id || true)"
+            if [[ -n "$session_id" ]]; then
+              terminate_session "$session_id"
+            else
+              echo "::error::The SSM StartSession response was not received; termination could not be verified."
+              status=1
             fi
           fi
           rm -rf -- "$EKS_TUNNEL_DIR"
